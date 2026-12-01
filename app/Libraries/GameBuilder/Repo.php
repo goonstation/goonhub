@@ -197,7 +197,7 @@ class Repo
 
     public function resetBranchToCommit(string $commit)
     {
-        return $this->run(['git', 'reset', '--hard', $commit]);
+        return $this->run(['git', 'reset', '--recurse-submodules', '--hard', $commit]);
     }
 
     public function merge(string $branch)
