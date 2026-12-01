@@ -134,6 +134,19 @@ services:
       - '${FORWARD_BROWSERLESS_PORT:-4444}:3000'
     networks:
       - sail
+  # Optional goonstation-builder service for GAME_BUILDER_DRIVER=remote.
+  # Start with: docker compose --profile builder up -d builder
+  builder:
+    hostname: builder
+    profiles: ['builder']
+    image: '${GAME_BUILDER_IMAGE:-goonstation-builder:local}'
+    environment:
+      BUILDER_API_TOKEN: '${GAME_BUILDER_TOKEN:-}'
+      BUILDER_GITHUB_TOKEN: '${GAME_BUILDER_GITHUB_TOKEN:-}'
+    volumes:
+      - 'goonstation-builder:/data'
+    networks:
+      - sail
 networks:
   sail:
     driver: bridge
@@ -141,4 +154,6 @@ volumes:
   sail-pgsql:
     driver: local
   sail-redis:
+    driver: local
+  goonstation-builder:
     driver: local

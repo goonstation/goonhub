@@ -44,3 +44,15 @@ There are some external services that the API relies on that are not yet public/
 
 - Map switches
 - VPN checking (unless you configure with your own IPQualityScore credentials)
+
+## Fallback exports
+
+See [SQLite fallback snapshots](docs/fallback-export.md) for the export command, schema, and consumer requirements.
+
+## Overseer
+
+See [Overseer integration](docs/overseer.md) for credentials, server URLs, uploads, and restart operation handling.
+
+## Game builds
+
+See [Remote game builds](docs/game-builder.md) for running builds on the goonstation-builder service instead of this host.

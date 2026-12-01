@@ -22,6 +22,20 @@ return [
         'upload_timeout' => 330,
     ],
 
+    'game_builder' => [
+        // "local" builds on this host (App\Libraries\GameBuilder\Build);
+        // "remote" sends builds to a goonstation-builder service.
+        'driver' => env('GAME_BUILDER_DRIVER', 'local'),
+        'url' => env('GAME_BUILDER_URL'),
+        'token' => env('GAME_BUILDER_TOKEN'),
+        'connect_timeout' => 10,
+        'timeout' => 30,
+        // A heartbeat arrives every ~2s while a build streams; this bounds a silent connection.
+        'read_timeout' => 30,
+        'download_timeout' => 300,
+        'reconnect_attempts' => 5,
+    ],
+
     'mailgun' => [
         'domain' => env('MAILGUN_DOMAIN'),
         'secret' => env('MAILGUN_SECRET'),

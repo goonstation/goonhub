@@ -16,6 +16,7 @@ use App\Models\GameBuildSetting;
 use App\Models\GameBuildTestMerge;
 use App\Models\GameServer;
 use App\Models\PlayerAdmin;
+use App\Services\GameBuilder;
 use App\Services\Overseer;
 use Illuminate\Support\Facades\App;
 use Illuminate\Support\Facades\Cache;
@@ -23,13 +24,14 @@ use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Process as FacadesProcess;
 use Illuminate\Support\Str;
+use RuntimeException;
 use Symfony\Component\Finder\SplFileInfo;
 use Symfony\Component\Process\Exception\ProcessFailedException;
 use Symfony\Component\Process\Exception\ProcessSignaledException;
 use Symfony\Component\Process\Process;
 use ZipArchive;
 
-class Build
+class Build implements RemoteBuildHandler
 {
     private GameServer $server;
 
@@ -93,6 +95,12 @@ class Build
 
     private $logFlushBatchTime = 1;
 
+    /** Whether this build runs on the goonstation-builder service. */
+    private bool $remote;
+
+    /** The builder's final result event, for remote builds. */
+    private ?array $remoteResult = null;
+
     public function __construct(GameServer $server, PlayerAdmin $admin, bool $mapSwitch = false)
     {
         $this->server = $server;
@@ -102,6 +110,7 @@ class Build
             ->first();
 
         $this->mapSwitch = $mapSwitch && $this->settings->map_id ? true : false;
+        $this->remote = GameBuilder::enabled();
 
         $this->rootDir = storage_path($this::$path);
         $this->rootByondDir = "{$this->rootDir}/byond";
@@ -818,6 +827,11 @@ class Build
         ], cwd: $this->buildDir);
         $this->runProcess($process);
 
+        $this->cleanupArtifacts();
+    }
+
+    private function cleanupArtifacts()
+    {
         $this->log('Cleaning up old artifacts');
         $artifacts = collect(File::allFiles($this->artifactsDir))
             ->filter(function ($artifact) {
@@ -903,6 +917,193 @@ class Build
         app(Overseer::class)->uploadBuild($this->server->overseer ?? '', $this->server->server_id, $files);
     }
 
+    /**
+     * The goonstation-builder build request. See the goonstation-builder README.
+     */
+    private function remoteSpec(): array
+    {
+        $serverId = $this->server->server_id;
+        $testMerges = GameBuildTestMerge::where('setting_id', $this->settings->id)
+            ->get()
+            ->map(fn (GameBuildTestMerge $testMerge) => array_filter([
+                'prId' => $testMerge->pr_id,
+                'commit' => $testMerge->commit ?: null,
+            ]))
+            ->values()
+            ->all();
+
+        $buildEnv = [];
+        foreach (['DISCORD_BOT_URL', 'DISCORD_BOT_CRASH_KEY'] as $key) {
+            $secret = GameBuildSecret::where('key', $key)->first();
+            if ($secret) {
+                $buildEnv[$key] = $secret->value;
+            }
+        }
+
+        $spec = [
+            'buildId' => $this->model->id,
+            'serverId' => $serverId,
+            'mapSwitch' => $this->mapSwitch,
+            'repo' => config('goonhub.github_organization').'/'.config('goonhub.github_repo'),
+            'branch' => $this->settings->branch,
+            'byond' => ['major' => (int) $this->settings->byond_major, 'minor' => (int) $this->settings->byond_minor],
+            'rustgVersion' => $this->settings->rustg_version,
+            'rpMode' => (bool) $this->settings->rp_mode,
+            'cdn' => [
+                'version' => $this->cdnVersion,
+                'baseUrl' => "https://cdn-{$serverId}.goonhub.com",
+                'preloadRscUrl' => "http://cdn-{$serverId}.goonhub.com/rsc.zip",
+            ],
+            'timezone' => now()->getTimezone()->getName(),
+            'testMerges' => $testMerges,
+            'config' => ['secrets' => $this->generateSecrets()],
+        ];
+        if ($this->settings->map_id) {
+            $spec['mapId'] = $this->settings->map_id;
+        }
+        if ($buildEnv) {
+            $spec['buildEnv'] = $buildEnv;
+        }
+
+        return $spec;
+    }
+
+    /**
+     * Run the build on the goonstation-builder service, then fetch its
+     * artifacts into the same places a local build leaves them.
+     */
+    private function buildRemote()
+    {
+        $this->checkCancelled();
+        $this->log('Sending build to the game builder');
+
+        $remoteBuild = new RemoteBuild(app(GameBuilder::class), $this);
+        ['id' => $id, 'result' => $result] = $remoteBuild->run($this->remoteSpec());
+        $this->remoteResult = $result;
+
+        switch ($result['status'] ?? null) {
+            case 'succeeded':
+                break;
+            case 'cancelled':
+                if (Cache::has($this->cancelCacheKey)) {
+                    throw new CancelledException;
+                }
+                throw new RuntimeException('The game builder cancelled the build.');
+            default:
+                $error = $result['error'] ?? '';
+                throw new RuntimeException(is_string($error) && $error !== '' ? $error : 'Build failed on the game builder.');
+        }
+
+        $this->downloadRemoteArtifacts($remoteBuild, $id, $result);
+        $this->syncRemoteRuntimes();
+    }
+
+    private function downloadRemoteArtifacts(RemoteBuild $remoteBuild, string $id, array $result)
+    {
+        $this->checkCancelled();
+        $this->log('Downloading artifacts from the game builder', group: 'Artifact Download');
+        $buildStamp = $this->getBuildStamp();
+
+        File::ensureDirectoryExists($this->artifactsDir);
+        File::ensureDirectoryExists($this->buildDir);
+        File::ensureDirectoryExists($this->buildCdnDir);
+        $cdnArchive = "{$this->buildCdnDir}/cdn-{$buildStamp}.tar.gz";
+
+        $downloaded = $remoteBuild->downloadArtifacts($id, $result, [
+            'game.tar.gz' => "{$this->artifactsDir}/game-{$buildStamp}.tar.gz",
+            'rsc.zip' => "{$this->buildDir}/rsc.zip",
+            'cdn.tar.gz' => $cdnArchive,
+        ], optional: ['cdn.tar.gz']);
+
+        if (isset($downloaded['cdn.tar.gz'])) {
+            // deployCdn() publishes browserassets/build, as after a local CDN build.
+            $this->log('Extracting CDN assets');
+            $cdnBuild = "{$this->buildCdnDir}/browserassets/build";
+            File::deleteDirectory($cdnBuild);
+            File::makeDirectory($cdnBuild, recursive: true);
+            try {
+                $this->runProcess(new Process([
+                    'tar', '-xzf', $cdnArchive, '-C', $cdnBuild, '--no-same-owner', '--no-same-permissions',
+                ]));
+            } finally {
+                File::delete($cdnArchive);
+            }
+        }
+
+        $this->cleanupArtifacts();
+    }
+
+    /**
+     * Keep local copies of the runtimes this build uses, which
+     * uploadArtifacts() and GameBuildArtifactsController serve from disk.
+     */
+    private function syncRemoteRuntimes()
+    {
+        $this->checkCancelled();
+        $client = app(GameBuilder::class);
+        $byondVersion = "{$this->settings->byond_major}.{$this->settings->byond_minor}";
+        $rustgVersion = $this->settings->rustg_version;
+
+        File::ensureDirectoryExists($this->rootByondDir);
+        $byondArchive = "{$this->rootByondDir}/$byondVersion.tar.gz";
+        if (File::missing($byondArchive)) {
+            $this->log("Downloading BYOND $byondVersion from the game builder");
+            $client->downloadRuntime("byond/$byondVersion.tar.gz", $byondArchive);
+        }
+
+        File::ensureDirectoryExists($this->rootRustgDir);
+        $rustgArchive = "{$this->rootRustgDir}/$rustgVersion.zip";
+        if (! $this->isValidRustgZip($rustgArchive, $rustgVersion)) {
+            $this->log("Downloading Rust-G $rustgVersion from the game builder");
+            $client->downloadRuntime("rustg/$rustgVersion.zip", $rustgArchive);
+            if (! $this->isValidRustgZip($rustgArchive, $rustgVersion)) {
+                File::delete($rustgArchive);
+                throw new RuntimeException("Rust-G $rustgVersion zip does not contain $rustgVersion/librust_g.so");
+            }
+        }
+
+        // The profiler is already inside the game archive; this copy only
+        // backs the download endpoint, so a failed refresh isn't fatal.
+        File::ensureDirectoryExists($this->rootByondTracyWriterDir);
+        try {
+            $client->downloadRuntime('byond-tracy-writer/latest.zip', "{$this->rootByondTracyWriterDir}/latest.zip");
+        } catch (\Throwable $e) {
+            $this->log('Failed to refresh byond-tracy-writer from the game builder: '.$e->getMessage());
+        }
+    }
+
+    public function builderLog(string $line, string $type, ?string $group): void
+    {
+        $this->log($line, $type, $group);
+    }
+
+    public function builderCommit(string $commit): void
+    {
+        $this->model->commit = $commit;
+        $this->model->save();
+    }
+
+    public function builderTestMerge(int $prId, string $commit, bool $merged, string $conflicts): void
+    {
+        // Pin the commit the builder used, so future builds don't silently
+        // pick up new (unreviewed) commits. Same rule as a local build.
+        if ($commit !== '') {
+            $testMerge = GameBuildTestMerge::where('setting_id', $this->settings->id)
+                ->where('pr_id', $prId)
+                ->first();
+            if ($testMerge && ! $testMerge->commit) {
+                $testMerge->commit = $commit;
+                $testMerge->save();
+            }
+        }
+
+        if ($merged) {
+            $this->testMergeSuccesses[] = $prId;
+        } else {
+            $this->testMergeConflicts[] = ['prId' => $prId, 'files' => $conflicts];
+        }
+    }
+
     private function buildFull()
     {
         $this->checkCancelled();
@@ -942,23 +1143,29 @@ class Build
             $this->lastLogFlush = time();
             $this->createModel();
             GameBuildStarted::dispatch($this->server->id, $this->model);
-            $this->log('Starting build');
 
-            if ($this->mapSwitch) {
-                $this->log('Detected map switch');
-            }
-
-            $this->log('Resetting repo', group: 'Repo');
-            $this->repo->init();
-            $this->repo->checkoutRemote($this->settings->branch);
-
-            if ($this->mapSwitch) {
-                $this->buildMapSwitch();
+            if ($this->remote) {
+                $this->buildRemote();
             } else {
-                $this->buildFull();
+                $this->log('Starting build');
+
+                if ($this->mapSwitch) {
+                    $this->log('Detected map switch');
+                }
+
+                $this->log('Resetting repo', group: 'Repo');
+                $this->repo->init();
+                $this->repo->checkoutRemote($this->settings->branch);
+
+                if ($this->mapSwitch) {
+                    $this->buildMapSwitch();
+                } else {
+                    $this->buildFull();
+                }
+
+                $this->createGameArtifacts();
             }
 
-            $this->createGameArtifacts();
             $this->log('Starting deployments', group: 'Deployment');
             $this->deployCdn();
             $this->uploadArtifacts();
@@ -1018,14 +1225,22 @@ class Build
         }
         $this->log('Notifying Discord bot', group: 'Discord Notification');
 
-        $commit = $this->repo->getHash($this->settings->branch);
+        if ($this->remote) {
+            $commit = $this->remoteResult['branchCommit'] ?? null;
+            $author = $this->remoteResult['author'] ?? null;
+            $message = $this->remoteResult['message'] ?? null;
+        } else {
+            $commit = $this->repo->getHash($this->settings->branch);
+            $author = $this->repo->getAuthor($commit);
+            $message = $this->repo->getMessage($commit);
+        }
         $data = [
             'server' => $this->server->server_id,
             'server_name' => $this->server->name,
             'last_compile' => $this->error,
             'branch' => $this->settings->branch,
-            'author' => $this->repo->getAuthor($commit),
-            'message' => $this->repo->getMessage($commit),
+            'author' => $author,
+            'message' => $message,
             'mapSwitch' => $this->mapSwitch,
             'commit' => $commit,
             'error' => (bool) $this->error,

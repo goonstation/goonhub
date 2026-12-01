@@ -1,0 +1,302 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Libraries\GameBuilder\CancelledException;
+use App\Libraries\GameBuilder\RemoteBuild;
+use App\Libraries\GameBuilder\RemoteBuildHandler;
+use App\Services\GameBuilder;
+use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Sleep;
+use RuntimeException;
+use Tests\TestCase;
+
+class GameBuilderTest extends TestCase
+{
+    private string $directory;
+
+    private string $token;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->token = str_repeat('b', 64);
+        config([
+            'services.game_builder.url' => 'http://builder.test:8080/',
+            'services.game_builder.token' => $this->token,
+            'services.game_builder.reconnect_attempts' => 2,
+        ]);
+        Http::preventStrayRequests();
+        Sleep::fake();
+        $this->directory = sys_get_temp_dir().'/game-builder-test-'.bin2hex(random_bytes(6));
+        mkdir($this->directory, 0700);
+    }
+
+    protected function tearDown(): void
+    {
+        foreach (glob($this->directory.'/*') ?: [] as $file) {
+            unlink($file);
+        }
+        rmdir($this->directory);
+        parent::tearDown();
+    }
+
+    private static function ndjson(array ...$events): string
+    {
+        return implode('', array_map(fn ($event) => json_encode($event)."\n", $events));
+    }
+
+    private static function stream(array ...$events)
+    {
+        return Http::response(self::ndjson(...$events), 200, ['Content-Type' => 'application/x-ndjson']);
+    }
+
+    private function handler(): RemoteBuildHandler
+    {
+        return new class implements RemoteBuildHandler
+        {
+            public array $logs = [];
+
+            public array $commits = [];
+
+            public array $merges = [];
+
+            public bool $cancelled = false;
+
+            public function builderLog(string $line, string $type, ?string $group): void
+            {
+                $this->logs[] = [$line, $type, $group];
+            }
+
+            public function builderCommit(string $commit): void
+            {
+                $this->commits[] = $commit;
+            }
+
+            public function builderTestMerge(int $prId, string $commit, bool $merged, string $conflicts): void
+            {
+                $this->merges[] = [$prId, $commit, $merged, $conflicts];
+            }
+
+            public function checkCancelled()
+            {
+                if ($this->cancelled) {
+                    throw new CancelledException;
+                }
+            }
+        };
+    }
+
+    public function test_driver_defaults_to_local(): void
+    {
+        $this->assertFalse(GameBuilder::enabled());
+        config(['services.game_builder.driver' => 'remote']);
+        $this->assertTrue(GameBuilder::enabled());
+    }
+
+    public function test_requires_configuration(): void
+    {
+        config(['services.game_builder.token' => '']);
+        $this->expectExceptionMessage('token is not configured');
+        (new GameBuilder)->health();
+    }
+
+    public function test_start_posts_the_spec_with_the_token(): void
+    {
+        Http::fake(['builder.test:8080/v1/builds' => Http::response(['id' => '42'], 202)]);
+
+        $id = (new GameBuilder)->start(['buildId' => 42, 'serverId' => 'main1']);
+
+        $this->assertSame('42', $id);
+        Http::assertSent(fn (Request $request) => $request->method() === 'POST'
+            && $request->url() === 'http://builder.test:8080/v1/builds'
+            && $request->hasHeader('Authorization', 'Bearer '.$this->token)
+            && $request['buildId'] === 42 && $request['serverId'] === 'main1');
+    }
+
+    public function test_start_reports_builder_errors(): void
+    {
+        Http::fake(['builder.test:8080/v1/builds' => Http::response(['error' => 'branch is invalid'], 422)]);
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('HTTP 422): branch is invalid');
+        (new GameBuilder)->start([]);
+    }
+
+    public function test_incompatible_api_version_is_rejected(): void
+    {
+        Http::fake(['builder.test:8080/v1/health' => Http::response(['status' => 'ok', 'apiVersion' => 2])]);
+
+        $this->expectExceptionMessage('API version 2 is not supported');
+        (new GameBuilder)->assertCompatible();
+    }
+
+    public function test_events_are_parsed_from_the_stream(): void
+    {
+        Http::fake(['builder.test:8080/v1/builds/42/events*' => self::stream(
+            ['seq' => 4, 'type' => 'log', 'line' => 'hello'],
+            ['type' => 'heartbeat'],
+            ['seq' => 5, 'type' => 'result', 'status' => 'succeeded'],
+        )]);
+
+        $events = [];
+        (new GameBuilder)->events('42', 3, function (array $event) use (&$events) {
+            $events[] = $event['type'];
+        });
+
+        $this->assertSame(['log', 'heartbeat', 'result'], $events);
+        Http::assertSent(fn (Request $request) => $request->url() === 'http://builder.test:8080/v1/builds/42/events?after=3');
+    }
+
+    public function test_cancel_tolerates_builds_that_already_ended(): void
+    {
+        Http::fake(['builder.test:8080/v1/builds/*' => Http::sequence()
+            ->push(['cancelled' => true], 202)
+            ->push(['error' => 'build is not running'], 409)
+            ->push(['error' => 'build not found'], 404)
+            ->push(['error' => 'boom'], 500),
+        ]);
+        $client = new GameBuilder;
+        $client->cancel('1');
+        $client->cancel('1');
+        $client->cancel('1');
+
+        $this->expectExceptionMessage('HTTP 500');
+        $client->cancel('1');
+    }
+
+    public function test_failed_download_leaves_no_file(): void
+    {
+        Http::fake(['builder.test:8080/v1/runtimes/*' => Http::response(['error' => 'not found'], 404)]);
+        $destination = $this->directory.'/516.1688.tar.gz';
+
+        try {
+            (new GameBuilder)->downloadRuntime('byond/516.1688.tar.gz', $destination);
+            $this->fail('download should have failed');
+        } catch (RuntimeException $e) {
+            $this->assertStringContainsString('HTTP 404', $e->getMessage());
+        }
+        $this->assertFileDoesNotExist($destination);
+        $this->assertFileDoesNotExist($destination.'.part');
+    }
+
+    public function test_remote_build_relays_events_and_returns_the_result(): void
+    {
+        Http::fake([
+            'builder.test:8080/v1/health' => Http::response(['apiVersion' => 1]),
+            'builder.test:8080/v1/builds' => Http::response(['id' => '7'], 202),
+            'builder.test:8080/v1/builds/7/events*' => self::stream(
+                ['seq' => 1, 'type' => 'log', 'stream' => 'out', 'group' => 'Repo', 'line' => 'Resetting repo'],
+                ['seq' => 2, 'type' => 'commit', 'commit' => 'abc123'],
+                ['seq' => 3, 'type' => 'testmerge', 'prId' => 12, 'commit' => 'def456', 'merged' => true],
+                ['seq' => 4, 'type' => 'testmerge', 'prId' => 13, 'commit' => 'fed654', 'merged' => false, 'conflicts' => "a.dm\nb.dm"],
+                ['seq' => 5, 'type' => 'log', 'stream' => 'err', 'line' => 'warning'],
+                ['type' => 'heartbeat'],
+                ['seq' => 6, 'type' => 'result', 'status' => 'succeeded', 'branchCommit' => 'abc123'],
+            ),
+        ]);
+        $handler = $this->handler();
+
+        $out = (new RemoteBuild(new GameBuilder, $handler))->run(['buildId' => 7]);
+
+        $this->assertSame('7', $out['id']);
+        $this->assertSame('succeeded', $out['result']['status']);
+        $this->assertSame([['Resetting repo', 'out', 'Repo'], ['warning', 'err', null]], $handler->logs);
+        $this->assertSame(['abc123'], $handler->commits);
+        $this->assertSame([[12, 'def456', true, ''], [13, 'fed654', false, "a.dm\nb.dm"]], $handler->merges);
+    }
+
+    public function test_remote_build_resumes_after_a_dropped_stream(): void
+    {
+        Http::fake([
+            'builder.test:8080/v1/health' => Http::response(['apiVersion' => 1]),
+            'builder.test:8080/v1/builds' => Http::response(['id' => '7'], 202),
+            'builder.test:8080/v1/builds/7/events*' => Http::sequence()
+                ->pushResponse(self::stream(
+                    ['seq' => 1, 'type' => 'log', 'line' => 'one'],
+                    ['seq' => 2, 'type' => 'log', 'line' => 'two'],
+                ))
+                ->pushResponse(self::stream(
+                    ['seq' => 3, 'type' => 'log', 'line' => 'three'],
+                    ['seq' => 4, 'type' => 'result', 'status' => 'failed', 'error' => 'compile error'],
+                )),
+        ]);
+        $handler = $this->handler();
+
+        $out = (new RemoteBuild(new GameBuilder, $handler))->run([]);
+
+        $this->assertSame('failed', $out['result']['status']);
+        $lines = array_column($handler->logs, 0);
+        $this->assertSame(['one', 'two', 'three'], array_values(array_filter($lines, fn ($line) => ! str_starts_with($line, 'Lost connection'))));
+        Http::assertSent(fn (Request $request) => str_ends_with($request->url(), '/events?after=0'));
+        Http::assertSent(fn (Request $request) => str_ends_with($request->url(), '/events?after=2'));
+    }
+
+    public function test_remote_build_gives_up_after_repeated_failures(): void
+    {
+        Http::fake([
+            'builder.test:8080/v1/health' => Http::response(['apiVersion' => 1]),
+            'builder.test:8080/v1/builds' => Http::response(['id' => '7'], 202),
+            'builder.test:8080/v1/builds/7/events*' => Http::response(['error' => 'unavailable'], 503),
+        ]);
+
+        $this->expectExceptionMessage('Lost connection to the game builder');
+        (new RemoteBuild(new GameBuilder, $this->handler()))->run([]);
+    }
+
+    public function test_cancelling_in_goonhub_cancels_the_remote_build(): void
+    {
+        Http::fake([
+            'builder.test:8080/v1/health' => Http::response(['apiVersion' => 1]),
+            'builder.test:8080/v1/builds' => Http::response(['id' => '9'], 202),
+            'builder.test:8080/v1/builds/9/events*' => self::stream(
+                ['seq' => 1, 'type' => 'log', 'line' => 'compiling'],
+                ['type' => 'heartbeat'],
+                ['seq' => 2, 'type' => 'result', 'status' => 'cancelled'],
+            ),
+            'builder.test:8080/v1/builds/9' => Http::response(['cancelled' => true], 202),
+        ]);
+        $handler = $this->handler();
+        $handler->cancelled = true;
+
+        try {
+            (new RemoteBuild(new GameBuilder, $handler))->run([]);
+            $this->fail('expected CancelledException');
+        } catch (CancelledException) {
+        }
+        Http::assertSent(fn (Request $request) => $request->method() === 'DELETE' && $request->url() === 'http://builder.test:8080/v1/builds/9');
+    }
+
+    public function test_artifacts_are_downloaded_and_verified(): void
+    {
+        $game = 'game archive bytes';
+        Http::fake([
+            'builder.test:8080/v1/builds/5/artifacts/game.tar.gz' => Http::response($game),
+            'builder.test:8080/v1/builds/5/artifacts/rsc.zip' => Http::response('tampered'),
+        ]);
+        $result = ['artifacts' => [
+            ['name' => 'game.tar.gz', 'size' => strlen($game), 'sha256' => hash('sha256', $game)],
+            ['name' => 'rsc.zip', 'size' => 3, 'sha256' => hash('sha256', 'rsc')],
+        ]];
+        $remote = new RemoteBuild(new GameBuilder, $this->handler());
+
+        $downloaded = $remote->downloadArtifacts('5', $result, [
+            'game.tar.gz' => $this->directory.'/game-5.tar.gz',
+            'cdn.tar.gz' => $this->directory.'/cdn.tar.gz',
+        ], optional: ['cdn.tar.gz']);
+        $this->assertSame(['game.tar.gz' => $this->directory.'/game-5.tar.gz'], $downloaded);
+        $this->assertStringEqualsFile($this->directory.'/game-5.tar.gz', $game);
+
+        try {
+            $remote->downloadArtifacts('5', $result, ['rsc.zip' => $this->directory.'/rsc.zip']);
+            $this->fail('checksum mismatch should fail');
+        } catch (RuntimeException $e) {
+            $this->assertStringContainsString('checksum', $e->getMessage());
+        }
+        $this->assertFileDoesNotExist($this->directory.'/rsc.zip');
+
+        $this->expectExceptionMessage('did not produce cdn.tar.gz');
+        $remote->downloadArtifacts('5', $result, ['cdn.tar.gz' => $this->directory.'/cdn.tar.gz']);
+    }
+}
