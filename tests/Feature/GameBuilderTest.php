@@ -91,13 +91,6 @@ class GameBuilderTest extends TestCase
         };
     }
 
-    public function test_driver_defaults_to_local(): void
-    {
-        $this->assertFalse(GameBuilder::enabled());
-        config(['services.game_builder.driver' => 'remote']);
-        $this->assertTrue(GameBuilder::enabled());
-    }
-
     public function test_requires_configuration(): void
     {
         config(['services.game_builder.token' => '']);

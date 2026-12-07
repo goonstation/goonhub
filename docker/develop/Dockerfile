@@ -34,8 +34,7 @@ RUN ln -snf /usr/share/zoneinfo/${TZ} /etc/localtime \
 
 ADD --chmod=0755 https://github.com/mlocati/docker-php-extension-installer/releases/latest/download/install-php-extensions /usr/local/bin/
 
-RUN dpkg --add-architecture i386; \
-    apt-get update; \
+RUN apt-get update; \
     apt-get install -yqq --no-install-recommends --show-progress \
     apt-utils \
     curl \
@@ -58,8 +57,6 @@ RUN dpkg --add-architecture i386; \
     jpegoptim optipng pngquant gifsicle webp libavif-bin \
     # Local dev packages
     gnupg2 sqlite3 libcap2-bin libpng-dev dnsutils librsvg2-bin fswatch \
-    # Stuff for building with Byond
-    gcc-multilib lib32stdc++6 zlib1g-dev:i386 libssl-dev:i386 pkg-config:i386 libstdc++6 libstdc++6:i386 libcurl4:i386 \
     # Install PHP extensions
     && install-php-extensions \
     bz2 \

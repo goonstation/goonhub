@@ -23,9 +23,7 @@ return [
     ],
 
     'game_builder' => [
-        // "local" builds on this host (App\Libraries\GameBuilder\Build);
-        // "remote" sends builds to a goonstation-builder service.
-        'driver' => env('GAME_BUILDER_DRIVER', 'local'),
+        // The goonstation-builder service that runs game builds.
         'url' => env('GAME_BUILDER_URL'),
         'token' => env('GAME_BUILDER_TOKEN'),
         'connect_timeout' => 10,

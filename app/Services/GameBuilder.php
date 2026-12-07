@@ -16,12 +16,6 @@ class GameBuilder
 {
     public const API_VERSION = 1;
 
-    /** Whether game builds are sent to the builder service. */
-    public static function enabled(): bool
-    {
-        return config('services.game_builder.driver') === 'remote';
-    }
-
     public function health(): array
     {
         return $this->json($this->expect($this->request()->get($this->url('/v1/health')), 200));

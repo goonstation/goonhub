@@ -13,14 +13,14 @@ use Illuminate\Database\Eloquent\Collection;
 use Throwable;
 
 /**
- * Warms the goonstation-builder service before switching game builds to it.
+ * Warms the goonstation-builder service, e.g. after deploying a fresh builder
+ * or adding a server, so the first real build isn't slowed by cold caches.
  *
  * For each server it runs a full build of the server's current settings on
  * the builder, which clones the mirrors and the server's checkout, installs
  * node_modules and the Python bootstrap venv, downloads BYOND and rust-g, and
  * runs a compile and CDN build as a smoke test. Test merges and secrets are
- * left out and the artifacts are never used. It works whatever
- * GAME_BUILDER_DRIVER is set to, as long as the builder URL and token are.
+ * left out and the artifacts are never used.
  */
 class WarmGameBuilder extends Command
 {

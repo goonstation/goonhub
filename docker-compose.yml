@@ -134,7 +134,7 @@ services:
       - '${FORWARD_BROWSERLESS_PORT:-4444}:3000'
     networks:
       - sail
-  # Optional goonstation-builder service for GAME_BUILDER_DRIVER=remote.
+  # Optional goonstation-builder service, for running game builds locally.
   # Start with: docker compose --profile builder up -d builder
   builder:
     hostname: builder

@@ -5,9 +5,7 @@ namespace App\Libraries\GameBuilder;
 use App\Events\GameBuildCancelled;
 use App\Events\GameBuildLog as EventsGameBuildLog;
 use App\Events\GameBuildStarted;
-use App\Exceptions\ByondOutageException;
 use App\Facades\GameBridge;
-use App\Helpers\QueryByond;
 use App\Libraries\DiscordBot;
 use App\Models\GameBuild;
 use App\Models\GameBuildLog;
@@ -21,13 +19,10 @@ use App\Services\Overseer;
 use Illuminate\Support\Facades\App;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\File;
-use Illuminate\Support\Facades\Http;
-use Illuminate\Support\Facades\Process as FacadesProcess;
 use Illuminate\Support\Str;
 use RuntimeException;
 use Symfony\Component\Finder\SplFileInfo;
 use Symfony\Component\Process\Exception\ProcessFailedException;
-use Symfony\Component\Process\Exception\ProcessSignaledException;
 use Symfony\Component\Process\Process;
 use ZipArchive;
 
@@ -36,8 +31,6 @@ class Build implements RemoteBuildHandler
     private GameServer $server;
 
     private PlayerAdmin $admin;
-
-    private Repo $repo;
 
     private GameBuild $model;
 
@@ -49,15 +42,11 @@ class Build implements RemoteBuildHandler
 
     private $rootDir;
 
-    private $tmpDir = '/tmp';
-
     private $rootByondDir;
 
     private $rootRustgDir;
 
     private $rootByondTracyWriterDir;
-
-    private $byondDir;
 
     private $serverDir;
 
@@ -75,17 +64,11 @@ class Build implements RemoteBuildHandler
 
     private $cdnVersion = 1;
 
-    private $testMergeBranch;
-
-    private $testMergeSuccesses = [];
-
     private $testMergeConflicts = [];
 
     private $error = '';
 
     private $cancelled = false;
-
-    private $procCacheKey;
 
     private $cancelCacheKey;
 
@@ -95,10 +78,7 @@ class Build implements RemoteBuildHandler
 
     private $logFlushBatchTime = 1;
 
-    /** Whether this build runs on the goonstation-builder service. */
-    private bool $remote;
-
-    /** The builder's final result event, for remote builds. */
+    /** The builder's final result event. */
     private ?array $remoteResult = null;
 
     public function __construct(GameServer $server, PlayerAdmin $admin, bool $mapSwitch = false)
@@ -110,7 +90,6 @@ class Build implements RemoteBuildHandler
             ->first();
 
         $this->mapSwitch = $mapSwitch && $this->settings->map_id ? true : false;
-        $this->remote = GameBuilder::enabled();
 
         $this->rootDir = storage_path($this::$path);
         $this->rootByondDir = "{$this->rootDir}/byond";
@@ -121,9 +100,6 @@ class Build implements RemoteBuildHandler
         $this->buildCdnDir = "{$this->serverDir}/buildcdn";
         $this->artifactsDir = "{$this->serverDir}/artifacts";
 
-        $byondVersion = "{$this->settings->byond_major}.{$this->settings->byond_minor}";
-        $this->byondDir = "{$this->rootByondDir}/$byondVersion";
-
         if (app()->environment('local')) {
             $this->cdnTargetRoot = "{$this->rootDir}/cdn";
             if (File::missing($this->cdnTargetRoot)) {
@@ -132,16 +108,12 @@ class Build implements RemoteBuildHandler
         }
         $this->cdnTarget = "{$this->cdnTargetRoot}/{$server->server_id}";
 
-        $this->procCacheKey = "GameBuild-{$this->server->server_id}-proc";
-        Cache::forget($this->procCacheKey);
         $this->cancelCacheKey = "GameBuild-{$this->server->server_id}-cancel";
         Cache::forget($this->cancelCacheKey);
 
         if (File::missing($this->rootDir)) {
             File::makeDirectory($this->rootDir);
         }
-
-        $this->repo = new Repo($this, $this->serverDir);
 
         $this->log("Created build object for {$server->server_id}");
     }
@@ -240,9 +212,7 @@ class Build implements RemoteBuildHandler
                 $line = '';
             }
         });
-        Cache::set($this->procCacheKey, $process->getPid());
         $process->wait();
-        Cache::forget($this->procCacheKey);
         if (! $process->isSuccessful()) {
             throw new ProcessFailedException($process);
         }
@@ -258,11 +228,8 @@ class Build implements RemoteBuildHandler
     public static function cancel(string $serverId, int $adminId, string $reason = '')
     {
         GameBuildCancelled::dispatch($serverId, $adminId, 'current');
+        // The running job notices this and forwards the cancel to the game builder.
         Cache::set("GameBuild-$serverId-cancel", ['adminId' => $adminId, 'reason' => $reason]);
-        $pid = Cache::get("GameBuild-$serverId-proc");
-        if ($pid) {
-            FacadesProcess::run("kill -9 $pid");
-        }
     }
 
     private function getBuildStamp()
@@ -295,128 +262,6 @@ class Build implements RemoteBuildHandler
         $this->model = $gameBuild;
     }
 
-    private function mergeTestMerges()
-    {
-        $this->checkCancelled();
-        $this->log('Checking for test merges', group: 'Test Merges');
-        $testMerges = GameBuildTestMerge::where('setting_id', $this->settings->id)
-            ->get();
-
-        if ($testMerges->isEmpty()) {
-            $this->log('None found');
-
-            return;
-        }
-
-        // Create and checkout testmerge branch if test merges found
-        $this->testMergeBranch = 'testmerge-'.time();
-        $this->repo->createAndCheckoutBranch($this->testMergeBranch);
-
-        foreach ($testMerges as $testMerge) {
-            if ($this->mergeTestMerge($testMerge)) {
-                $this->testMergeSuccesses[] = $testMerge->pr_id;
-            }
-        }
-    }
-
-    private function mergeTestMerge(GameBuildTestMerge $testMerge)
-    {
-        $this->checkCancelled();
-        $this->log("Merging PR #{$testMerge->pr_id}");
-        $prBranch = "pr-{$testMerge->pr_id}";
-
-        // This fetches the PR and makes a new branch at the latest HEAD
-        $this->repo->fetchPr($testMerge->pr_id);
-        $this->repo->checkout($prBranch);
-
-        if ($testMerge->commit) {
-            // Move the new PR branch to a specific commit if specified
-            $this->repo->resetBranchToCommit($testMerge->commit);
-        } else {
-            // If no commit was specified, save whatever the latest HEAD commit is
-            // This is so we don't always update to the latest on future merges, which introduces security risks
-            $latestCommitHash = $this->repo->getHash();
-            $testMerge->commit = $latestCommitHash;
-            $testMerge->save();
-        }
-
-        // Move back to our primary test merge branch
-        $this->repo->checkout($this->testMergeBranch);
-
-        // Attempt to merge PR in, with handling to skip it if there are conflicts
-        try {
-            $this->repo->merge($prBranch);
-        } catch (ProcessFailedException) {
-            $conflictedFiles = $this->repo->getConflictedFiles();
-            if ($conflictedFiles === '+secret' && $this->repo->resolveSecretConflict()) {
-                $this->log('Merged conflict in +secret');
-            } else {
-                $this->log('Failed to merge due to conflicts');
-                $this->testMergeConflicts[] = [
-                    'prId' => $testMerge->pr_id,
-                    'files' => $conflictedFiles,
-                ];
-                $this->repo->abortMerge();
-
-                return false;
-            }
-        }
-
-        $this->repo->commit("Testmerge $prBranch");
-
-        return true;
-    }
-
-    private function generateBuildDefines()
-    {
-        $this->checkCancelled();
-        $this->log('Generating build defines');
-        $localHash = $this->repo->getHash();
-        $localAuthor = $this->repo->getAuthor($localHash);
-        $originHash = $this->repo->getHash($this->settings->branch);
-        $originAuthor = $this->repo->getAuthor($originHash);
-        $now = now();
-
-        $defines = [
-            '#define LIVE_SERVER',
-            "var/global/vcs_revision = \"$localHash\"",
-            "var/global/vcs_author = \"$localAuthor\"",
-            "#define VCS_REVISION \"$localHash\"",
-            "#define VCS_AUTHOR \"$localAuthor\"",
-            "#define ORIGIN_REVISION \"$originHash\"",
-            "#define ORIGIN_AUTHOR \"$originAuthor\"",
-            "#define BUILD_TIME_TIMEZONE_ALPHA \"{$now->getTimezone()->getName()}\"",
-            "#define BUILD_TIME_TIMEZONE_OFFSET {$now->getOffset()}",
-            "#define BUILD_TIME_FULL \"{$now->toDateTimeString()}\"",
-            "#define BUILD_TIME_YEAR {$now->year}",
-            "#define BUILD_TIME_MONTH {$now->month}",
-            "#define BUILD_TIME_DAY {$now->day}",
-            "#define BUILD_TIME_HOUR {$now->hour}",
-            "#define BUILD_TIME_MINUTE {$now->minute}",
-            "#define BUILD_TIME_SECOND {$now->second}",
-            "#define BUILD_TIME_UNIX {$now->unix()}",
-            "#define PRELOAD_RSC_URL \"http://cdn-{$this->server->server_id}.goonhub.com/rsc.zip\"",
-            "#define CDN_VERSION {$this->cdnVersion}",
-        ];
-
-        if ($this->settings->map_id) {
-            $defines[] = "#define MAP_OVERRIDE_{$this->settings->map_id}";
-        }
-        if ($this->settings->rp_mode) {
-            $defines[] = '#define RP_MODE';
-        }
-        if (! empty($this->testMergeSuccesses)) {
-            $mergedPrIds = implode(',', $this->testMergeSuccesses);
-            $defines[] = "#define TESTMERGE_PRS list($mergedPrIds)";
-
-            foreach ($this->testMergeSuccesses as $prId) {
-                $defines[] = "#define TESTMERGE_$prId";
-            }
-        }
-
-        return implode("\n", $defines);
-    }
-
     private function generateSecrets()
     {
         $this->checkCancelled();
@@ -439,145 +284,6 @@ class Build implements RemoteBuildHandler
         return implode("\n", $secrets);
     }
 
-    private function prepareBuildDir()
-    {
-        $this->checkCancelled();
-        $this->log('Preparing build directory', group: 'Build Preparation');
-
-        // Ensure build dir exists and is empty
-        if (File::exists($this->buildDir)) {
-            File::deleteDirectory($this->buildDir, preserve: true);
-        } else {
-            File::makeDirectory($this->buildDir, recursive: true);
-        }
-
-        // Copy repo dir contents to build, without git history
-        $this->log('Copying repository to build directory');
-        $process = Process::fromShellCommandline("rsync -a --exclude=.git {$this->repo->repoDir}/ {$this->buildDir}");
-        $this->runProcess($process);
-
-        // Defines needed to compile the game correctly
-        File::put("{$this->buildDir}/_std/__build.dm", $this->generateBuildDefines());
-
-        // Merge various secret things into the main repo
-        $this->log('Merging in secret repository config');
-        File::copyDirectory("{$this->buildDir}/+secret/config", "{$this->buildDir}/config");
-
-        // Add secret tokens to config
-        File::append("{$this->buildDir}/config/config.txt", $this->generateSecrets());
-    }
-
-    private function updateByond()
-    {
-        $this->checkCancelled();
-        $this->log('Checking for updates', group: 'Byond');
-        $version = "{$this->settings->byond_major}.{$this->settings->byond_minor}";
-
-        if (File::exists($this->byondDir)) {
-            // Byond version already downloaded
-            $this->log("Already downloaded $version");
-
-            return;
-        }
-
-        $this->log('Updating');
-
-        if (! File::exists($this->rootByondDir)) {
-            File::makeDirectory($this->rootByondDir);
-        }
-
-        $workDir = $this->tmpDir.'/byond-'.time();
-        File::makeDirectory($workDir, recursive: true);
-
-        Http::sink("$workDir/byond.zip")
-            ->get("https://byond-builds.dm-lang.org/{$this->settings->byond_major}/{$version}_byond_linux.zip");
-
-        // try {
-        //     QueryByond::query(
-        //         "https://www.byond.com/download/build/{$this->settings->byond_major}/{$version}_byond_linux.zip",
-        //         Http::sink("$workDir/byond.zip")
-        //     );
-        // } catch (ByondOutageException) {
-        //     throw new \Exception('Byond is experiencing an outage, unable to download new version');
-        // }
-
-        $zip = new ZipArchive;
-        $zip->open("$workDir/byond.zip");
-        $zip->extractTo($workDir);
-        $zip->close();
-        File::moveDirectory("$workDir/byond", "$workDir/$version");
-        // ZipArchive does not restore permissions
-        shell_exec("chmod -R 770 $workDir/$version");
-
-        $process = new Process([
-            'tar', 'czf',
-            "{$this->rootByondDir}/$version.tar.gz",
-            $version,
-        ], cwd: $workDir);
-        $this->runProcess($process);
-
-        shell_exec("mv $workDir/$version {$this->byondDir}");
-        File::deleteDirectory($workDir);
-
-        $this->log("Downloaded $version");
-    }
-
-    private function compile()
-    {
-        $this->checkCancelled();
-        $this->log('Compiling', group: 'Compilation');
-
-        // Debug: cause a compile error
-        // File::append("{$this->buildDir}/code/world/world.dm", "\nthisProcDoesNotExist()");
-
-        $process = new Process(
-            ["{$this->byondDir}/bin/DreamMaker", 'goonstation.dme'],
-            cwd: $this->buildDir,
-            env: [
-                'PATH' => "{$this->byondDir}/bin:".getenv('PATH'),
-                'LD_LIBRARY_PATH' => "{$this->byondDir}/bin",
-            ],
-            timeout: 150 // 2.5 minutes
-        );
-        $this->runProcess($process);
-
-        $this->log('Success');
-    }
-
-    private function updateRustg()
-    {
-        $this->checkCancelled();
-        $this->log('Checking for updates', group: 'Rust-G');
-
-        $version = $this->settings->rustg_version;
-        $path = "{$this->rootRustgDir}/$version.zip";
-        if ($this->isValidRustgZip($path, $version)) {
-            // Rust-G version already downloaded
-            $this->log("Already downloaded $version");
-
-            return;
-        }
-
-        $this->log('Updating');
-
-        if (! File::exists($this->rootRustgDir)) {
-            File::makeDirectory($this->rootRustgDir);
-        }
-
-        Http::sink($path)
-            ->connectTimeout(15)
-            ->retry(3, 2000, throw: false)
-            ->get("https://rustg.goonhub.com/$version.zip")
-            ->throw();
-
-        if (! $this->isValidRustgZip($path, $version)) {
-            File::delete($path);
-            throw new \Exception("Rust-G $version zip does not contain $version/librust_g.so");
-        }
-
-        $this->log("Downloaded $version");
-    }
-
     /**
      * Overseer requires runtime archives to contain a version directory
      *
@@ -593,241 +299,6 @@ class Build implements RemoteBuildHandler
         $zip->close();
 
         return $valid;
-    }
-
-    private function updateByondTracyWriter()
-    {
-        $this->checkCancelled();
-        $this->log('Checking for updates', group: 'BYOND Tracy Writer');
-
-        $artifactPath = "{$this->rootByondTracyWriterDir}/latest.zip";
-        $this->log('Refreshing latest artifact');
-
-        if (! File::exists($this->rootByondTracyWriterDir)) {
-            File::makeDirectory($this->rootByondTracyWriterDir);
-        }
-
-        // Download to a temp file so a failed refresh never destroys the last good artifact
-        $tmpPath = "$artifactPath.tmp";
-        File::delete($tmpPath);
-
-        try {
-            Http::sink($tmpPath)
-                ->connectTimeout(15)
-                ->timeout(120)
-                ->retry(3, 2000, throw: false)
-                ->throw()
-                ->get('https://byond-tracy-writer.goonhub.com/latest.zip');
-            File::move($tmpPath, $artifactPath);
-        } catch (\Throwable $e) {
-            File::delete($tmpPath);
-            if (! File::exists($artifactPath)) {
-                throw $e;
-            }
-            $this->log('Download failed, using previously cached byond-tracy-writer: '.$e->getMessage());
-        }
-
-        // Unpacked into the build so the profiler is deployed with the Byond version it was built for
-        $zip = new ZipArchive;
-        $zip->open($artifactPath);
-        $zip->extractTo($this->buildDir);
-        $zip->close();
-
-        $this->log('Downloaded latest byond-tracy-writer');
-    }
-
-    private function buildCdn()
-    {
-        $this->checkCancelled();
-        $this->log('Building CDN', group: 'CDN');
-        // if (File::exists($this->buildCdnDir)) {
-        //     $process = Process::fromShellCommandline(
-        //         "find . -type f \( ".
-        //             '! -path "./node_modules/*" '.
-        //             '! -path "./build/*" '.
-        //             '! -path "./tgui/*" '.
-        //         "\) -exec diff -q {} \"{$this->buildDir}/browserassets/\"{} \;",
-        //         "{$this->buildCdnDir}/browserassets"
-        //     );
-        //     $process->run();
-        //     $hasBrowserAssetsChanges = (bool) $process->getErrorOutput();
-
-        //     $process = Process::fromShellCommandline(
-        //         "find . -type f \( ".
-        //             '! -path "./.yarn/*" '.
-        //             '! -path "./.pnp.cjs" '.
-        //         "\) -exec diff -q {} \"{$this->buildDir}/tgui/\"{} \;",
-        //         "{$this->buildCdnDir}/tgui"
-        //     );
-        //     $process->run();
-        //     $hasTguiChanges = (bool) $process->getErrorOutput();
-
-        //     if (! $hasBrowserAssetsChanges && ! $hasTguiChanges) {
-        //         // CDN files haven't changed, avoid rebuilding
-        //         $this->log('No changes');
-
-        //         return;
-        //     }
-        // } else {
-        //     File::makeDirectory($this->buildCdnDir);
-        // }
-
-        if (File::missing($this->buildCdnDir)) {
-            File::makeDirectory($this->buildCdnDir);
-        }
-
-        $this->log('Preparing build directory');
-
-        // Backup node modules
-        File::moveDirectory("{$this->buildCdnDir}/browserassets/node_modules", "{$this->buildCdnDir}/browserassets_modules");
-        // Clean up old files
-        File::deleteDirectory("{$this->buildCdnDir}/browserassets");
-        File::deleteDirectory("{$this->buildCdnDir}/tgui");
-        File::deleteDirectory("{$this->buildCdnDir}/+secret");
-        // Transfer new files
-        File::moveDirectory("{$this->buildDir}/browserassets", "{$this->buildCdnDir}/browserassets");
-        File::moveDirectory("{$this->buildDir}/tgui", "{$this->buildCdnDir}/tgui");
-        if (File::exists("{$this->buildDir}/+secret/browserassets")) {
-            File::copyDirectory("{$this->buildDir}/+secret/browserassets", "{$this->buildCdnDir}/+secret/browserassets");
-        }
-        // Copy +secret/tgui so tgui build can find secret interfaces relative to its workspace root
-        if (File::exists("{$this->buildDir}/+secret/tgui")) {
-            File::copyDirectory("{$this->buildDir}/+secret/tgui", "{$this->buildCdnDir}/+secret/tgui");
-        }
-        // Restore node modules backup
-        File::moveDirectory("{$this->buildCdnDir}/browserassets_modules", "{$this->buildCdnDir}/browserassets/node_modules");
-
-        $this->log('Building');
-
-        $process = Process::fromShellCommandline(
-            'npm install --no-progress --quiet',
-            cwd: "{$this->buildCdnDir}/browserassets",
-            timeout: 120
-        );
-        $this->runProcess($process);
-
-        $process = Process::fromShellCommandline(
-            'npm run tgui:manifest',
-            cwd: "{$this->buildCdnDir}/browserassets",
-            env: ['NODE_ENV' => 'production']
-        );
-        $this->runProcess($process);
-
-        File::move(
-            "{$this->buildCdnDir}/browserassets/build/tgui-manifest.json",
-            "{$this->buildCdnDir}/tgui/packages/tgui/goonstation/cdn-manifest.json"
-        );
-
-        $yarnEnv = [
-            'YARN_ENABLE_COLORS' => false,
-            'YARN_ENABLE_PROGRESS_BARS' => false,
-            'YARN_ENABLE_TELEMETRY' => false,
-        ];
-
-        $process = Process::fromShellCommandline(
-            'bin/tgui --clean',
-            cwd: "{$this->buildCdnDir}/tgui",
-            env: $yarnEnv
-        );
-        $this->runProcess($process);
-
-        $process = Process::fromShellCommandline(
-            'bin/tgui --build',
-            cwd: "{$this->buildCdnDir}/tgui",
-            env: $yarnEnv
-        );
-        $this->runProcess($process);
-
-        if (File::exists("{$this->buildCdnDir}/+secret/browserassets/src")) {
-            $this->log('Copying secret browserassets');
-            $process = Process::fromShellCommandline(
-                "rsync -rl {$this->buildCdnDir}/+secret/browserassets/src/ {$this->buildCdnDir}/browserassets/src/"
-            );
-            $this->runProcess($process);
-        }
-
-        $process = Process::fromShellCommandline(
-            'npm run build',
-            cwd: "{$this->buildCdnDir}/browserassets",
-            env: [
-                'NODE_ENV' => 'production',
-                'CDN_VERSION' => $this->cdnVersion,
-                'CDN_BASE_URL' => "https://cdn-{$this->server->server_id}.goonhub.com",
-            ]
-        );
-        $this->runProcess($process);
-
-        $manifest = "{$this->buildCdnDir}/browserassets/build/manifest.json";
-        if (File::exists($manifest)) {
-            File::copy($manifest, "{$this->buildDir}/cdn-manifest.json");
-        }
-
-        $this->log('Built');
-    }
-
-    private function createGameArtifacts()
-    {
-        $this->checkCancelled();
-        $this->log('Creating game artifacts', group: 'Game Artifact');
-        $buildStamp = $this->getBuildStamp();
-
-        // Dump test merge PR details to json files that the game can later read for whatever
-        $this->log('Dumping test merge pull request details');
-        File::makeDirectory("{$this->buildDir}/testmerges");
-        foreach ($this->testMergeSuccesses as $prId) {
-            try {
-                Http::sink("{$this->buildDir}/testmerges/$prId.json")
-                    ->get("https://api.github.com/repos/goonstation/goonstation/pulls/$prId");
-            } catch (\Throwable) {
-                // dont care if this fails
-            }
-        }
-
-        // Stamp runtime tool versions so the game startup script can pick the right stuff
-        $this->log('Generating .env.build');
-        $buildEnv = [
-            "BUILDSTAMP=$buildStamp",
-            "BYOND_MAJOR_VERSION={$this->settings->byond_major}",
-            "BYOND_MINOR_VERSION={$this->settings->byond_minor}",
-            "RUSTG_VERSION={$this->settings->rustg_version}",
-        ];
-        $discordBotUrl = GameBuildSecret::where('key', 'DISCORD_BOT_URL')->first();
-        $discordBotCrashKey = GameBuildSecret::where('key', 'DISCORD_BOT_CRASH_KEY')->first();
-        if ($discordBotUrl) {
-            $buildEnv[] = "DISCORD_BOT_URL={$discordBotUrl->value}";
-        }
-        if ($discordBotCrashKey) {
-            $buildEnv[] = "DISCORD_BOT_CRASH_KEY={$discordBotCrashKey->value}";
-        }
-        File::put("{$this->buildDir}/.env.build", implode("\n", $buildEnv));
-
-        $this->log('Creating rsc.zip');
-        $zip = new ZipArchive;
-        $zip->open("{$this->buildDir}/rsc.zip", ZipArchive::CREATE);
-        $zip->addFile("{$this->buildDir}/goonstation.rsc", 'goonstation.rsc');
-        $zip->close();
-
-        if (File::missing($this->artifactsDir)) {
-            File::makeDirectory($this->artifactsDir);
-        }
-
-        // What to include in the deployed game
-        $include = [
-            'goonstation.dmb', 'goonstation.rsc', 'buildByond.conf', '.env.build', 'cdn-manifest.json',
-            'libprof.so',
-            'assets', 'config', 'strings', 'sound', 'tools', 'testmerges',
-            '+secret/assets', '+secret/strings', '+secret/icons',
-        ];
-        $this->log('Creating new game build artifact archive');
-        $process = new Process([
-            'tar', '--exclude=tools/bootstrap/.cache',
-            '--warning=no-failed-read', '--ignore-failed-read', '-czf',
-            "{$this->artifactsDir}/game-$buildStamp.tar.gz",
-            ...$include,
-        ], cwd: $this->buildDir);
-        $this->runProcess($process);
-
-        $this->cleanupArtifacts();
     }
 
     private function cleanupArtifacts()
@@ -950,7 +421,7 @@ class Build implements RemoteBuildHandler
 
     /**
      * Run the build on the goonstation-builder service, then fetch its
-     * artifacts into the same places a local build leaves them.
+     * artifacts into the places deployCdn() and uploadArtifacts() read from.
      */
     private function buildRemote()
     {
@@ -996,7 +467,7 @@ class Build implements RemoteBuildHandler
         ], optional: ['cdn.tar.gz']);
 
         if (isset($downloaded['cdn.tar.gz'])) {
-            // deployCdn() publishes browserassets/build, as after a local CDN build.
+            // deployCdn() publishes browserassets/build.
             $this->log('Extracting CDN assets');
             $cdnBuild = "{$this->buildCdnDir}/browserassets/build";
             File::deleteDirectory($cdnBuild);
@@ -1066,7 +537,7 @@ class Build implements RemoteBuildHandler
     public function builderTestMerge(int $prId, string $commit, bool $merged, string $conflicts): void
     {
         // Pin the commit the builder used, so future builds don't silently
-        // pick up new (unreviewed) commits. Same rule as a local build.
+        // pick up new (unreviewed) commits.
         if ($commit !== '') {
             $testMerge = GameBuildTestMerge::where('setting_id', $this->settings->id)
                 ->where('pr_id', $prId)
@@ -1077,44 +548,9 @@ class Build implements RemoteBuildHandler
             }
         }
 
-        if ($merged) {
-            $this->testMergeSuccesses[] = $prId;
-        } else {
+        if (! $merged) {
             $this->testMergeConflicts[] = ['prId' => $prId, 'files' => $conflicts];
         }
-    }
-
-    private function buildFull()
-    {
-        $this->checkCancelled();
-        $this->repo->fetch();
-        $this->repo->reset();
-
-        $this->model->commit = $this->repo->getHash();
-        $this->model->save();
-
-        $this->mergeTestMerges();
-        $this->updateByond();
-        $this->prepareBuildDir();
-
-        $this->compile();
-        $this->updateRustg();
-        $this->updateByondTracyWriter();
-        $this->buildCdn();
-    }
-
-    private function buildMapSwitch()
-    {
-        $this->checkCancelled();
-        $this->model->commit = $this->repo->getHash();
-        $this->model->save();
-
-        $this->mergeTestMerges();
-        $this->updateByond();
-        $this->prepareBuildDir();
-        $this->compile();
-        $this->updateRustg();
-        $this->updateByondTracyWriter();
     }
 
     public function start()
@@ -1124,27 +560,7 @@ class Build implements RemoteBuildHandler
             $this->createModel();
             GameBuildStarted::dispatch($this->server->id, $this->model);
 
-            if ($this->remote) {
-                $this->buildRemote();
-            } else {
-                $this->log('Starting build');
-
-                if ($this->mapSwitch) {
-                    $this->log('Detected map switch');
-                }
-
-                $this->log('Resetting repo', group: 'Repo');
-                $this->repo->init();
-                $this->repo->checkoutRemote($this->settings->branch);
-
-                if ($this->mapSwitch) {
-                    $this->buildMapSwitch();
-                } else {
-                    $this->buildFull();
-                }
-
-                $this->createGameArtifacts();
-            }
+            $this->buildRemote();
 
             $this->log('Starting deployments', group: 'Deployment');
             $this->deployCdn();
@@ -1163,7 +579,7 @@ class Build implements RemoteBuildHandler
             $this->log($message, group: 'error');
             $this->error = $message ? $message : true;
 
-        } catch (ProcessSignaledException|CancelledException) {
+        } catch (CancelledException) {
             $cancelled = Cache::get($this->cancelCacheKey);
             Cache::forget($this->cancelCacheKey);
 
@@ -1205,15 +621,9 @@ class Build implements RemoteBuildHandler
         }
         $this->log('Notifying Discord bot', group: 'Discord Notification');
 
-        if ($this->remote) {
-            $commit = $this->remoteResult['branchCommit'] ?? null;
-            $author = $this->remoteResult['author'] ?? null;
-            $message = $this->remoteResult['message'] ?? null;
-        } else {
-            $commit = $this->repo->getHash($this->settings->branch);
-            $author = $this->repo->getAuthor($commit);
-            $message = $this->repo->getMessage($commit);
-        }
+        $commit = $this->remoteResult['branchCommit'] ?? null;
+        $author = $this->remoteResult['author'] ?? null;
+        $message = $this->remoteResult['message'] ?? null;
         $data = [
             'server' => $this->server->server_id,
             'server_name' => $this->server->name,
