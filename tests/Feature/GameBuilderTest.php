@@ -5,6 +5,9 @@ namespace Tests\Feature;
 use App\Libraries\GameBuilder\CancelledException;
 use App\Libraries\GameBuilder\RemoteBuild;
 use App\Libraries\GameBuilder\RemoteBuildHandler;
+use App\Libraries\GameBuilder\RemoteBuildSpec;
+use App\Models\GameBuildSetting;
+use App\Models\GameServer;
 use App\Services\GameBuilder;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
@@ -298,5 +301,65 @@ class GameBuilderTest extends TestCase
 
         $this->expectExceptionMessage('did not produce cdn.tar.gz');
         $remote->downloadArtifacts('5', $result, ['cdn.tar.gz' => $this->directory.'/cdn.tar.gz']);
+    }
+
+    public function test_exists_checks_the_builder_for_a_build_id(): void
+    {
+        Http::fake([
+            'builder.test:8080/v1/builds/5' => Http::response(['id' => '5', 'running' => false]),
+            'builder.test:8080/v1/builds/6' => Http::response(['error' => 'build not found'], 404),
+        ]);
+        $client = new GameBuilder;
+
+        $this->assertTrue($client->exists('5'));
+        $this->assertFalse($client->exists('6'));
+    }
+
+    public function test_spec_is_built_from_server_settings(): void
+    {
+        config(['goonhub.github_organization' => 'goonstation', 'goonhub.github_repo' => 'goonstation']);
+        $server = new GameServer;
+        $server->server_id = 'main1';
+        $settings = new GameBuildSetting;
+        $settings->branch = 'master';
+        $settings->byond_major = 516;
+        $settings->byond_minor = 1688;
+        $settings->rustg_version = 'v7.1.1-G';
+        $settings->rp_mode = false;
+        $settings->map_id = 'COGMAP2';
+
+        $warm = RemoteBuildSpec::make($server, $settings, 41);
+        $this->assertSame([
+            'buildId' => 41,
+            'serverId' => 'main1',
+            'mapSwitch' => false,
+            'repo' => 'goonstation/goonstation',
+            'branch' => 'master',
+            'byond' => ['major' => 516, 'minor' => 1688],
+            'rustgVersion' => 'v7.1.1-G',
+            'rpMode' => false,
+            'cdn' => [
+                'version' => 1,
+                'baseUrl' => 'https://cdn-main1.goonhub.com',
+                'preloadRscUrl' => 'http://cdn-main1.goonhub.com/rsc.zip',
+            ],
+            'timezone' => 'UTC',
+            'testMerges' => [],
+            'config' => ['secrets' => ''],
+            'mapId' => 'COGMAP2',
+        ], $warm);
+
+        $settings->map_id = null;
+        $full = RemoteBuildSpec::make($server, $settings, 42, [
+            'mapSwitch' => true,
+            'testMerges' => [['prId' => 12, 'commit' => 'abc']],
+            'secrets' => 'KEY value',
+            'buildEnv' => ['DISCORD_BOT_URL' => 'https://bot'],
+        ]);
+        $this->assertArrayNotHasKey('mapId', $full);
+        $this->assertTrue($full['mapSwitch']);
+        $this->assertSame([['prId' => 12, 'commit' => 'abc']], $full['testMerges']);
+        $this->assertSame(['secrets' => 'KEY value'], $full['config']);
+        $this->assertSame(['DISCORD_BOT_URL' => 'https://bot'], $full['buildEnv']);
     }
 }

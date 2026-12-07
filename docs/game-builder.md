@@ -21,6 +21,19 @@ php artisan horizon:terminate
 
 Switching back to `local` is the rollback: the local builder is unchanged.
 
+## Warming the builder before switching
+
+A server's first build on a new builder clones the repo and installs node packages, which takes several minutes. Warm the builder first, while `GAME_BUILDER_DRIVER` is still `local` (only `GAME_BUILDER_URL` and `GAME_BUILDER_TOKEN` need to be set):
+
+```sh
+php artisan gh:warm-game-builder          # every active server with build settings
+php artisan gh:warm-game-builder main1 -v # chosen servers, with full build output
+```
+
+For each server it runs a full build of the server's current settings on the builder: the mirrors and the server's checkout, `node_modules`, the Python bootstrap venv, BYOND and rust-g all get cached, and the compile and CDN build double as a smoke test. Test merges and secrets are left out, and the artifacts are never used. The builder runs them as its concurrency limit allows; the command waits for all of them and fails if any server wasn't warmed.
+
+Each warm-up reuses one of the server's past `GameBuild` ids (the builder uses goonhub's build ids as its own). goonhub never hands an old id out again, so it can't collide with a real build, and because it's lower than future ids the builder prunes it before real builds. Running it again is safe: it picks a past id the builder hasn't seen.
+
 ## How a remote build runs
 
 1. `Build::start()` creates the `GameBuild` record as before, then `buildRemote()` checks that the builder speaks API v1 and sends it a build spec (`remoteSpec()`): server, branch, BYOND and rust-g versions, map, RP mode, CDN URLs, timezone, test merges with their pinned commits, the `config.txt` secrets and `.env.build` extras.

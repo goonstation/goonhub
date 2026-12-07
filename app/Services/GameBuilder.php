@@ -95,6 +95,18 @@ class GameBuilder
         }
     }
 
+    /** Whether the builder knows a build with this id (running or retained). */
+    public function exists(string $id): bool
+    {
+        $response = $this->request()->get($this->url('/v1/builds/'.rawurlencode($id)));
+        if ($response->status() === 404) {
+            return false;
+        }
+        $this->expect($response, 200);
+
+        return true;
+    }
+
     /** Ask the builder to cancel a build. A build that already ended is not an error. */
     public function cancel(string $id): void
     {

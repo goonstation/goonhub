@@ -922,7 +922,6 @@ class Build implements RemoteBuildHandler
      */
     private function remoteSpec(): array
     {
-        $serverId = $this->server->server_id;
         $testMerges = GameBuildTestMerge::where('setting_id', $this->settings->id)
             ->get()
             ->map(fn (GameBuildTestMerge $testMerge) => array_filter([
@@ -940,32 +939,13 @@ class Build implements RemoteBuildHandler
             }
         }
 
-        $spec = [
-            'buildId' => $this->model->id,
-            'serverId' => $serverId,
+        return RemoteBuildSpec::make($this->server, $this->settings, $this->model->id, [
             'mapSwitch' => $this->mapSwitch,
-            'repo' => config('goonhub.github_organization').'/'.config('goonhub.github_repo'),
-            'branch' => $this->settings->branch,
-            'byond' => ['major' => (int) $this->settings->byond_major, 'minor' => (int) $this->settings->byond_minor],
-            'rustgVersion' => $this->settings->rustg_version,
-            'rpMode' => (bool) $this->settings->rp_mode,
-            'cdn' => [
-                'version' => $this->cdnVersion,
-                'baseUrl' => "https://cdn-{$serverId}.goonhub.com",
-                'preloadRscUrl' => "http://cdn-{$serverId}.goonhub.com/rsc.zip",
-            ],
-            'timezone' => now()->getTimezone()->getName(),
+            'cdnVersion' => $this->cdnVersion,
             'testMerges' => $testMerges,
-            'config' => ['secrets' => $this->generateSecrets()],
-        ];
-        if ($this->settings->map_id) {
-            $spec['mapId'] = $this->settings->map_id;
-        }
-        if ($buildEnv) {
-            $spec['buildEnv'] = $buildEnv;
-        }
-
-        return $spec;
+            'secrets' => $this->generateSecrets(),
+            'buildEnv' => $buildEnv,
+        ]);
     }
 
     /**

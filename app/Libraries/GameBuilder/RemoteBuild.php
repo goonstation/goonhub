@@ -32,9 +32,28 @@ class RemoteBuild
      */
     public function run(array $spec): array
     {
-        $this->client->assertCompatible();
-        $id = $this->client->start($spec);
+        $id = $this->start($spec);
 
+        return ['id' => $id, 'result' => $this->follow($id)];
+    }
+
+    /** Check the builder's API version and start a build, returning its id. */
+    public function start(array $spec): string
+    {
+        $this->client->assertCompatible();
+
+        return $this->client->start($spec);
+    }
+
+    /**
+     * Follow a started build to the end and return its result event.
+     *
+     * @throws CancelledException if the build was cancelled in goonhub (the builder is told to stop).
+     */
+    public function follow(string $id): array
+    {
+        $this->lastSeq = 0;
+        $this->result = null;
         $maxAttempts = (int) config('services.game_builder.reconnect_attempts', 5);
         $failures = 0;
         while ($this->result === null) {
@@ -58,7 +77,7 @@ class RemoteBuild
             }
         }
 
-        return ['id' => $id, 'result' => $this->result];
+        return $this->result;
     }
 
     private function handle(string $id, array $event): void
