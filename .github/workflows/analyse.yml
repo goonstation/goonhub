@@ -22,7 +22,10 @@ jobs:
         php: [8.4]
 
     env:
-      extensions: pcntl, zip, pgsql, gd, imap, mysql, bcmath, soap, intl, ldap, msgpack, igbinary, redis, swoole, memcached, pcov, imagick
+      # No swoole: analysis doesn't load it (phpstan uses swoole/ide-helper's
+      # stubs), and php8.4-swoole 6.3 depends on the virtual php8.4-mysqlnd
+      # package, which shivammathur/cache-extensions can't download.
+      extensions: pcntl, zip, pgsql, gd, imap, mysql, bcmath, soap, intl, ldap, msgpack, igbinary, redis, memcached, pcov, imagick
 
     steps:
       - name: Checkout code
