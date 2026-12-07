@@ -40,7 +40,7 @@ class RemoteBuild
     /** Check the builder's API version and start a build, returning its id. */
     public function start(array $spec): string
     {
-        $this->client->assertCompatible();
+        $this->client->assertCompatible(isset($spec['cdn']['upload']));
 
         return $this->client->start($spec);
     }

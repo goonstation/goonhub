@@ -128,6 +128,41 @@ class GameBuilderTest extends TestCase
         (new GameBuilder)->assertCompatible();
     }
 
+    public function test_cdn_upload_requires_builder_storage(): void
+    {
+        Http::fake(['builder.test:8080/v1/health' => Http::sequence()
+            ->push(['apiVersion' => 1, 'cdnUpload' => false])
+            ->push(['apiVersion' => 1, 'cdnUpload' => true])
+            ->push(['apiVersion' => 1, 'cdnUpload' => false]),
+        ]);
+        $client = new GameBuilder;
+
+        try {
+            $client->assertCompatible(cdnUpload: true);
+            $this->fail('expected an exception');
+        } catch (RuntimeException $e) {
+            $this->assertStringContainsString('no CDN storage configured', $e->getMessage());
+        }
+        $client->assertCompatible(cdnUpload: true);
+        $client->assertCompatible();
+    }
+
+    public function test_remote_build_checks_cdn_storage_when_uploading(): void
+    {
+        Http::fake([
+            'builder.test:8080/v1/health' => Http::response(['apiVersion' => 1, 'cdnUpload' => false]),
+            'builder.test:8080/v1/builds' => Http::response(['id' => '1'], 202),
+        ]);
+
+        try {
+            (new RemoteBuild(new GameBuilder, $this->handler()))->start(['cdn' => ['upload' => ['rscKey' => 'x']]]);
+            $this->fail('expected an exception');
+        } catch (RuntimeException $e) {
+            $this->assertStringContainsString('no CDN storage configured', $e->getMessage());
+        }
+        Http::assertNotSent(fn (Request $request) => $request->method() === 'POST');
+    }
+
     public function test_events_are_parsed_from_the_stream(): void
     {
         Http::fake(['builder.test:8080/v1/builds/42/events*' => self::stream(
@@ -354,5 +389,30 @@ class GameBuilderTest extends TestCase
         $this->assertSame([['prId' => 12, 'commit' => 'abc']], $full['testMerges']);
         $this->assertSame(['secrets' => 'KEY value'], $full['config']);
         $this->assertSame(['DISCORD_BOT_URL' => 'https://bot'], $full['buildEnv']);
+    }
+
+    public function test_r2_spec_uploads_to_per_build_rsc_key(): void
+    {
+        config([
+            'services.game_cdn.driver' => 'r2',
+            'services.game_cdn.url' => 'https://cdn.goonhub.com/',
+        ]);
+        $server = new GameServer;
+        $server->server_id = 'main1';
+        $settings = new GameBuildSetting;
+        $settings->branch = 'master';
+        $settings->byond_major = 516;
+        $settings->byond_minor = 1688;
+        $settings->rustg_version = 'v7.1.1-G';
+
+        $spec = RemoteBuildSpec::make($server, $settings, 42);
+
+        $this->assertTrue(RemoteBuildSpec::uploadsCdn());
+        $this->assertSame([
+            'version' => 1,
+            'baseUrl' => 'https://cdn.goonhub.com/main1',
+            'preloadRscUrl' => 'https://cdn.goonhub.com/rsc/main1/42.zip',
+            'upload' => ['assetsPrefix' => 'main1/', 'rscKey' => 'rsc/main1/42.zip'],
+        ], $spec['cdn']);
     }
 }

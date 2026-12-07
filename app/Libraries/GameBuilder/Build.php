@@ -456,12 +456,22 @@ class Build implements RemoteBuildHandler
         $buildStamp = $this->getBuildStamp();
 
         File::ensureDirectoryExists($this->artifactsDir);
+        $gameArchive = "{$this->artifactsDir}/game-{$buildStamp}.tar.gz";
+
+        if (RemoteBuildSpec::uploadsCdn()) {
+            // The builder already uploaded the CDN assets and rsc.zip to R2.
+            $remoteBuild->downloadArtifacts($id, $result, ['game.tar.gz' => $gameArchive]);
+            $this->cleanupArtifacts();
+
+            return;
+        }
+
         File::ensureDirectoryExists($this->buildDir);
         File::ensureDirectoryExists($this->buildCdnDir);
         $cdnArchive = "{$this->buildCdnDir}/cdn-{$buildStamp}.tar.gz";
 
         $downloaded = $remoteBuild->downloadArtifacts($id, $result, [
-            'game.tar.gz' => "{$this->artifactsDir}/game-{$buildStamp}.tar.gz",
+            'game.tar.gz' => $gameArchive,
             'rsc.zip' => "{$this->buildDir}/rsc.zip",
             'cdn.tar.gz' => $cdnArchive,
         ], optional: ['cdn.tar.gz']);
@@ -563,7 +573,9 @@ class Build implements RemoteBuildHandler
             $this->buildRemote();
 
             $this->log('Starting deployments', group: 'Deployment');
-            $this->deployCdn();
+            if (! RemoteBuildSpec::uploadsCdn()) {
+                $this->deployCdn();
+            }
             $this->uploadArtifacts();
 
             if ($this->mapSwitch) {

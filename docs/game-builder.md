@@ -10,6 +10,8 @@ The builder's README documents its API, security model and deployment.
 | --- | --- |
 | `GAME_BUILDER_URL` | Builder base URL, e.g. `http://10.0.0.2:8080`. Reach it over a private network; the API has no TLS. |
 | `GAME_BUILDER_TOKEN` | The builder's `BUILDER_API_TOKEN`. |
+| `GAME_CDN_DRIVER` | `local` (default): goonhub downloads the CDN assets and `rsc.zip` and serves them from `/cdn` as `cdn-<server>.goonhub.com`. `r2`: the builder uploads them to R2 itself. |
+| `GAME_CDN_URL` | With `r2`: the CDN base URL (`https://cdn.goonhub.com`). Assets are under `/<server>/` and the rsc preload at `/rsc/<server>/<buildId>.zip`. |
 
 Timeouts and reconnect attempts are under `services.game_builder` in `config/services.php`. After changing them, restart the workers so they load the new configuration:
 
@@ -41,10 +43,9 @@ Each warm-up reuses one of the server's past `GameBuild` ids (the builder uses g
 3. If the connection drops, it reconnects and resumes after the last event it received (`services.game_builder.reconnect_attempts` times).
 4. When the build succeeds, goonhub downloads and checksums the artifacts:
    - `game.tar.gz` → `storage/app/game-builder/servers/<server>/artifacts/game-<buildId>.tar.gz`
-   - `rsc.zip` → the build directory, for `deployCdn()`
-   - `cdn.tar.gz` (full builds) → extracted to `buildcdn/browserassets/build`, for `deployCdn()`
+   - with `GAME_CDN_DRIVER=local` only: `rsc.zip` → the build directory and `cdn.tar.gz` (full builds) → extracted to `buildcdn/browserassets/build`, for `deployCdn()`. With `r2` the builder has already uploaded both (log group `CDN Upload`), and goonhub first checks that the builder reports `cdnUpload` in its health.
 5. It keeps local copies of the BYOND and rust-g archives (downloaded from the builder only when missing) and refreshes byond-tracy-writer, because `uploadArtifacts()` and `GameBuildArtifactsController` serve them from disk.
-6. Deployment (`deployCdn()`, `uploadArtifacts()`), the map switch notification and the Discord notification run on goonhub. The Discord payload's branch commit, author and message come from the builder's result.
+6. Deployment (`deployCdn()` with the `local` CDN driver, `uploadArtifacts()`), the map switch notification and the Discord notification run on goonhub. The Discord payload's branch commit, author and message come from the builder's result.
 
 ## Cancellation
 

@@ -21,12 +21,19 @@ class GameBuilder
         return $this->json($this->expect($this->request()->get($this->url('/v1/health')), 200));
     }
 
-    /** Fail unless the builder speaks the API version this client was written for. */
-    public function assertCompatible(): void
+    /**
+     * Fail unless the builder speaks the API version this client was written
+     * for, and (with $cdnUpload) can upload CDN files to object storage.
+     */
+    public function assertCompatible(bool $cdnUpload = false): void
     {
-        $version = $this->health()['apiVersion'] ?? null;
+        $health = $this->health();
+        $version = $health['apiVersion'] ?? null;
         if ($version !== self::API_VERSION) {
             throw new RuntimeException('Game builder API version '.json_encode($version).' is not supported (expected '.self::API_VERSION.').');
+        }
+        if ($cdnUpload && ($health['cdnUpload'] ?? false) !== true) {
+            throw new RuntimeException('The game builder has no CDN storage configured, but GAME_CDN_DRIVER is r2.');
         }
     }
 

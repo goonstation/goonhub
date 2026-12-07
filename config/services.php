@@ -34,6 +34,15 @@ return [
         'reconnect_attempts' => 5,
     ],
 
+    'game_cdn' => [
+        // "local": goonhub downloads the CDN assets and rsc.zip from the
+        // builder and serves them from /cdn (cdn-<server>.goonhub.com).
+        // "r2": the builder uploads them to R2, served from `url` (assets under
+        // /<server>/, rsc.zip under /rsc/<server>/<buildId>.zip).
+        'driver' => env('GAME_CDN_DRIVER', 'local'),
+        'url' => env('GAME_CDN_URL', 'https://cdn.goonhub.com'),
+    ],
+
     'mailgun' => [
         'domain' => env('MAILGUN_DOMAIN'),
         'secret' => env('MAILGUN_SECRET'),
