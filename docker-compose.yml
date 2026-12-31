@@ -143,10 +143,50 @@ services:
     environment:
       BUILDER_API_TOKEN: '${GAME_BUILDER_TOKEN:-}'
       BUILDER_GITHUB_TOKEN: '${GAME_BUILDER_GITHUB_TOKEN:-}'
+      # Upload CDN files to the local RustFS bucket (R2 in production).
+      BUILDER_R2_ENDPOINT: 'http://cdn:9000'
+      BUILDER_R2_BUCKET: 'goonstation-cdn'
+      BUILDER_R2_ACCESS_KEY_ID: 'goonhub'
+      BUILDER_R2_SECRET_ACCESS_KEY: 'goonhub-dev-secret'
     volumes:
       - 'goonstation-builder:/data'
     networks:
       - sail
+    depends_on:
+      cdn-init:
+        condition: service_completed_successfully
+  # Local stand-in for the R2 game CDN: an S3-compatible server. Assets are
+  # served at http://localhost:${FORWARD_CDN_PORT:-9000}/goonstation-cdn/.
+  cdn:
+    hostname: cdn
+    profiles: ['builder']
+    image: 'rustfs/rustfs:1.0.7'
+    environment:
+      RUSTFS_ACCESS_KEY: 'goonhub'
+      RUSTFS_SECRET_KEY: 'goonhub-dev-secret'
+    ports:
+      - '${FORWARD_CDN_PORT:-9000}:9000'
+    volumes:
+      - 'goonstation-cdn:/data'
+    networks:
+      - sail
+  # Creates the bucket with public read access, then exits.
+  cdn-init:
+    profiles: ['builder']
+    image: 'amazon/aws-cli:2.43.4'
+    entrypoint: ['sh', '/init.sh']
+    environment:
+      AWS_ACCESS_KEY_ID: 'goonhub'
+      AWS_SECRET_ACCESS_KEY: 'goonhub-dev-secret'
+      AWS_DEFAULT_REGION: 'us-east-1'
+      CDN_ENDPOINT: 'http://cdn:9000'
+      CDN_BUCKET: 'goonstation-cdn'
+    volumes:
+      - './docker/develop/cdn/init.sh:/init.sh:ro'
+    networks:
+      - sail
+    depends_on:
+      - cdn
 networks:
   sail:
     driver: bridge
@@ -156,4 +196,6 @@ volumes:
   sail-redis:
     driver: local
   goonstation-builder:
+    driver: local
+  goonstation-cdn:
     driver: local

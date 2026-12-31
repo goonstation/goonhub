@@ -70,3 +70,9 @@ docker compose --profile builder up -d builder
 ```
 
 Set `GAME_BUILDER_URL=http://builder:8080`, `GAME_BUILDER_TOKEN` (at least 32 characters; the compose service uses it as the builder's API token), and `GAME_BUILDER_GITHUB_TOKEN` (read access to the game repo and `+secret`).
+
+The profile also starts a local CDN in place of R2:
+- `cdn`: [RustFS](https://github.com/rustfs/rustfs), an S3-compatible server, with its data in the `goonstation-cdn` volume. The builder uploads to it with fixed dev credentials.
+- `cdn-init`: creates the `goonstation-cdn` bucket on every start, readable without credentials and with `Access-Control-Allow-Origin: *`, then exits. Listing and writing still need the credentials.
+
+Files are served at `http://localhost:9000/goonstation-cdn/<key>`. Use `GAME_CDN_DRIVER=r2` and `GAME_CDN_URL=http://localhost:9000/goonstation-cdn`, as in `.env.example`. If port 9000 is taken, set `FORWARD_CDN_PORT` and change the port in `GAME_CDN_URL` to match. The game ignores the CDN when its `env` is `dev`, so this mainly lets builds run the same upload path as production.
